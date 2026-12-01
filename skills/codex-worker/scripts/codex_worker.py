@@ -11,7 +11,9 @@ import sys
 import tempfile
 from pathlib import Path
 
-from codex_review import DEFAULT_TIMEOUT_SECS, ReviewError, codex_home, find_codex, parse_events, tail, terminate
+from codex_review import (
+    DEFAULT_TIMEOUT_SECS, SERVICE_TIER_OVERRIDE, ReviewError, codex_home, find_codex, parse_events, tail, terminate,
+)
 
 
 SCHEMA = Path(__file__).resolve().parent.parent / "references" / "turn-schema.json"
@@ -61,6 +63,7 @@ def run_turn(args, prompt, result, directory):
         argv += ["-m", result["model"]]
     if result["effort"]:
         argv += ["-c", f'model_reasoning_effort={json.dumps(result["effort"])}']
+    argv += SERVICE_TIER_OVERRIDE
     argv += ["--json", "--output-schema", str(SCHEMA), "-o", str(final), "--skip-git-repo-check", "-"]
 
     failure = None

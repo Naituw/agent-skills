@@ -7,10 +7,16 @@ description: Delegate coding, investigation, or independent code and design revi
 
 Run these commands with a signed-in Codex CLI. Resolve script paths from this skill's folder.
 
-- Start a task with `python3 scripts/codex_worker.py start --cd DIR --model MODEL_ID --effort EFFORT "TASK"`. Choose the model and effort using the [model guidance](#model). Include the relevant scope and expected result.
-- Continue with `python3 scripts/codex_worker.py reply --cd DIR THREAD_ID "FOLLOW-UP"`. Use the returned directory and thread ID to answer a question or give Codex more work.
+- Start a task with `python3 scripts/codex_worker.py start --cd DIR --model MODEL_ID --effort EFFORT - <<'EOF'` (or pass a short `"TASK"` directly; `-` reads stdin so multi-line prompts, quotes, and backticks are not expanded by the shell). Choose the model and effort using the [model guidance](#model). Include the relevant scope and expected result.
+- Continue with `python3 scripts/codex_worker.py reply --cd DIR THREAD_ID - <<'EOF'` (or `"FOLLOW-UP"`). Use the returned directory and thread ID to answer a question or give Codex more work.
 
 Both commands default to read-only. Add `--write` on turns where Codex should edit the workspace, plus repeatable `--add-dir DIR` for extra writable directories outside `--cd`. For turns that require host tools or system services blocked by `workspace-write` (e.g., `xcodebuild` / `CoreSimulator`), you may pass `--sandbox danger-full-access` explicitly on that turn; note that this lowers safety by removing sandbox isolation, so pass it only when strictly necessary and prefer read-only or `--write` (+ `--add-dir`) otherwise. Sandbox flags are per-turn and are not persisted across turns. Each turn returns JSON with `thread_id`, `cwd`, `status` (`completed`, `needs_input`, or `failed`), and `message`.
+
+## Async & parallel runs
+
+Worker and review turns often take several minutes: run them in the background when other work can proceed or when fanning out multiple tasks, and wait for completion notifications rather than polling with `sleep` (unless your environment forbids background tasks).
+
+To run independent workers concurrently, issue multiple calls in the same turn. When multiple `--write` workers share a working tree, note in their prompts that other workers are active so each keeps edits scoped to its task and leaves unrelated changes alone; use separate `git worktree`s only when tasks heavily rewrite the same files or run conflicting builds.
 
 ## Model
 
@@ -20,6 +26,8 @@ Prefer Sol with `xhigh` for 中档 or 中级, Astra with `xhigh` for 高档 or �
 
 `reply` reuses the model and effort selected for the thread. Pass new options only to change them.
 
+Codex runs on its default speed tier. Both scripts pin `service_tier="default"`, which overrides a `service_tier` set in the user's Codex config (for example `ultrafast`), and there is no option to change it.
+
 ## Defensive code
 
 Codex models like to program defensively. Code written by Codex needs a review afterwards to avoid unnecessary defensive code.
@@ -27,8 +35,6 @@ Codex models like to program defensively. Code written by Codex needs a review a
 ## Review
 
 Start a read-only worker for a review you want to discuss in the same thread. For the dedicated Git diff or document review runner with model options and saved reports, see `python3 scripts/codex_review.py run --help`.
-
-Reviews can take many minutes: when other work can proceed in parallel, run the review in the background and collect the result later instead of waiting on it (unless your environment forbids background tasks).
 
 Check findings against the code or document and use your own judgment. Do not accept a review wholesale: Codex also tends to ask for defensive code in reviews, so identify those findings. Accept well-supported findings and apply fixes within the task's scope.
 

@@ -72,6 +72,17 @@ class CodexWorkerTests(unittest.TestCase):
         self.assertEqual(argv[:3], ["exec", "-s", "read-only"])
         self.assertNotIn("--add-dir", argv)
 
+    def test_every_turn_pins_the_default_service_tier(self):
+        tier = 'service_tier="default"'
+        for argv in (
+            ("start", "--cd", str(self.work), "hello"),
+            ("reply", "--cd", str(self.work), "thread-123", "follow up"),
+        ):
+            code, _, _ = self.run_cli(*argv)
+            self.assertEqual(code, 0)
+            recorded = self.recorded_argv()
+            self.assertEqual(recorded[recorded.index(tier) - 1], "-c")
+
     def test_write_and_add_dir_before_resume(self):
         extra2 = self.tmp / "extra2"
         extra2.mkdir()

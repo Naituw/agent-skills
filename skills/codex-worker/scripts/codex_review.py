@@ -41,7 +41,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 try:  # Python 3.11+
     import tomllib
-except ImportError:  # pragma: no cover - older interpreters only lose the "inherited model" display
+except ImportError:  # Python < 3.11: read_codex_defaults() uses _top_level_strings() instead
     tomllib = None  # type: ignore[assignment]
 
 SKILL_DIR = Path(__file__).resolve().parent.parent
@@ -50,6 +50,10 @@ REFERENCES_DIR = SKILL_DIR / "references"
 KNOWN_EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max", "ultra")
 EFFORT_SYNONYMS = {"extrahigh": "xhigh", "extra-high": "xhigh", "x-high": "xhigh", "x_high": "xhigh"}
 DEFAULT_TIMEOUT_SECS = 1800
+# Every run uses Codex's default speed tier. Without this, a `service_tier` in the user's Codex config (e.g. "ultrafast")
+# would apply to every worker and review run. Codex leaves a tier the model does not advertise out of the request, which
+# selects the default tier.
+SERVICE_TIER_OVERRIDE = ["-c", 'service_tier="default"']
 FALLBACK_CODEX_BINS = (
     "/opt/homebrew/bin/codex",
     "/usr/local/bin/codex",
@@ -197,12 +201,27 @@ def load_catalogue(path: Optional[Path] = None) -> List[ModelInfo]:
     return models
 
 
+_TOML_TABLE = re.compile(r"^\s*\[[^\]]*\]\]?\s*(?:#.*)?$")
+_TOML_STRING_SETTING = re.compile(r"""^\s*([A-Za-z0-9_-]+)\s*=\s*(?:"([^"\\]*)"|'([^']*)')\s*(?:#.*)?$""")
+
+
+def _top_level_strings(text: str) -> Dict[str, str]:
+    """Plain string settings above the first table of a TOML file: all read_codex_defaults() needs on Python < 3.11."""
+    settings: Dict[str, str] = {}
+    for line in text.splitlines():
+        if _TOML_TABLE.match(line):
+            break
+        found = _TOML_STRING_SETTING.match(line)
+        if found:
+            settings[found.group(1)] = found.group(2) if found.group(2) is not None else found.group(3)
+    return settings
+
+
 def read_codex_defaults() -> Dict[str, str]:
     """Top-level model settings from the user-level Codex config (display and validation only)."""
-    if tomllib is None:
-        return {}
     try:
-        data = tomllib.loads((codex_home() / "config.toml").read_text(encoding="utf-8"))
+        text = (codex_home() / "config.toml").read_text(encoding="utf-8")
+        data = tomllib.loads(text) if tomllib else _top_level_strings(text)
     except (OSError, ValueError):
         return {}
     return {k: v for k, v in data.items() if k in ("model", "model_reasoning_effort", "review_model") and isinstance(v, str)}
@@ -463,7 +482,7 @@ def build_command(
     in_git_repo: bool,
 ) -> List[str]:
     """argv for codex. Prompts are fed through stdin ("-"), so quoting and ARG_MAX never matter."""
-    overrides = ["-c", 'sandbox_mode="read-only"', "-c", 'approval_policy="never"']
+    overrides = [*SERVICE_TIER_OVERRIDE, "-c", 'sandbox_mode="read-only"', "-c", 'approval_policy="never"']
     if resolved.effort:
         overrides += ["-c", f'model_reasoning_effort="{resolved.effort}"']
     if resolved.model and mode != "doc":

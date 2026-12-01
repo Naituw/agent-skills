@@ -240,6 +240,35 @@ class ResolveModelTests(Base):
     def test_codex_defaults_ignore_nested_tables(self):
         self.assertEqual(cr.read_codex_defaults(), {"model": "gpt-6-astra", "model_reasoning_effort": "max"})
 
+    CODEX_CONFIG = textwrap.dedent(
+        """\
+        # user settings
+        model = "gpt-6-astra"  # the daily model
+        model_reasoning_effort = 'max'
+        service_tier = "ultrafast"
+        review_model = "gpt-6-luna"
+        profiles.fast.model = "dotted key"
+        tools = { model = "inline table" }
+
+        [mcp_servers.x]
+        model = "nested table"
+
+        [[agents]]
+        model = "array of tables"
+        """
+    )
+    CODEX_CONFIG_DEFAULTS = {"model": "gpt-6-astra", "model_reasoning_effort": "max", "review_model": "gpt-6-luna"}
+
+    def test_codex_defaults_without_tomllib(self):
+        (self.codex_home / "config.toml").write_text(self.CODEX_CONFIG)
+        with mock.patch.object(cr, "tomllib", None):
+            self.assertEqual(cr.read_codex_defaults(), self.CODEX_CONFIG_DEFAULTS)
+
+    @unittest.skipUnless(cr.tomllib, "tomllib needs Python 3.11+")
+    def test_codex_defaults_with_tomllib_match_the_fallback(self):
+        (self.codex_home / "config.toml").write_text(self.CODEX_CONFIG)
+        self.assertEqual(cr.read_codex_defaults(), self.CODEX_CONFIG_DEFAULTS)
+
     def test_exact_slug_wins_even_when_other_names_contain_it(self):
         self.assertEqual(self.resolve("gpt-6-sol").model, "gpt-6-sol")
 
@@ -370,6 +399,7 @@ class DryRunTests(Base):
         self.assertEqual(argv[argv.index("-m") + 1], "gpt-6-luna")
         for expected in ('sandbox_mode="read-only"', 'approval_policy="never"', 'model_reasoning_effort="low"', 'review_model="gpt-6-luna"'):
             self.assertIn(expected, argv)
+        self.assertEqual(argv[argv.index('service_tier="default"') - 1], "-c")
         self.assertIsNone(plan["stdin"])
         self.assertNotIn("-", argv[-1:])
         self.assertFalse(Path(plan["artifacts_dir"]).exists(), "dry-run must not create artifacts")
