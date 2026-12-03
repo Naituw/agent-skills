@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import contextlib
+import datetime as dt
 import io
 import json
 import os
@@ -52,19 +53,28 @@ FAKE_CODEX = textwrap.dedent(
         if os.environ.get("FAKE_CODEX_LOGGED_OUT"):
             print("Not logged in"); sys.exit(1)
         print("Logged in using ChatGPT"); sys.exit(0)
-    stdin_text = sys.stdin.read()
-    pathlib.Path(os.environ["FAKE_CODEX_RECORD"]).write_text(
-        json.dumps({"argv": argv, "stdin": stdin_text, "cwd": os.getcwd()}))
     mode = os.environ.get("FAKE_CODEX_MODE", "ok")
     if mode == "sleep":
         time.sleep(60)
+    if mode == "quiet":
+        time.sleep(1.5)
+    print(json.dumps({"type": "thread.started", "thread_id": "fake-thread-1"}), flush=True)
+    if mode == "retry":
+        # Never read stdin. A synchronous pipe writer would be blocked throughout these retries.
+        for i in range(25):
+            print("retrying", file=sys.stderr, flush=True)
+            print(json.dumps({"type": "error", "message": "retrying"}), flush=True)
+            time.sleep(0.1)
+        sys.exit(1)
+    stdin_text = sys.stdin.read()
+    pathlib.Path(os.environ["FAKE_CODEX_RECORD"]).write_text(
+        json.dumps({"argv": argv, "stdin": stdin_text, "cwd": os.getcwd()}))
     out = argv[argv.index("-o") + 1] if "-o" in argv else None
     model = argv[argv.index("-m") + 1] if "-m" in argv else "config-default-model"
     effort = None
     for i, a in enumerate(argv):
         if a == "-c" and argv[i + 1].startswith("model_reasoning_effort="):
             effort = argv[i + 1].split("=", 1)[1].strip('"')
-    print(json.dumps({"type": "thread.started", "thread_id": "fake-thread-1"}))
     if "--output-schema" in argv:
         if mode == "turn-failed":
             print(json.dumps({"type": "turn.failed", "error": {"message": "turn failed"}}))
@@ -79,18 +89,25 @@ FAKE_CODEX = textwrap.dedent(
     if mode == "fail":
         print(json.dumps({"type": "turn.failed", "error": {"message": "boom"}}))
         sys.stderr.write("fatal: boom\\n"); sys.exit(1)
+    day = pathlib.Path(os.environ["CODEX_HOME"]) / "sessions" / datetime.datetime.now().strftime("%Y/%m/%d")
+    day.mkdir(parents=True, exist_ok=True)
+    def session_meta(thread, parent=None):
+        return json.dumps({"type": "session_meta", "payload": {"id": thread, "parent_thread_id": parent}})
+    if mode in ("child-rollout", "unrelated-rollout"):
+        parent = "fake-thread-1" if mode == "child-rollout" else "another-thread"
+        with (day / "rollout-live-child.jsonl").open("w") as child:
+            print(session_meta("child", parent), file=child)
+            for i in range(15):
+                print(json.dumps({"type": "event_msg", "payload": {"type": "token_count"}}), file=child, flush=True)
+                time.sleep(0.12)
     text = "## Findings\\n- fake review of " + (stdin_text.splitlines()[0] if stdin_text else "diff")
     print(json.dumps({"type": "item.completed", "item": {"id": "i0", "type": "agent_message", "text": text}}))
     tokens = 0 if os.environ.get("FAKE_CODEX_ZERO_USAGE") else 1
     print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": tokens, "output_tokens": tokens}}))
     if out and mode != "no-output-file":
         pathlib.Path(out).write_text(text)
-    day = pathlib.Path(os.environ["CODEX_HOME"]) / "sessions" / datetime.datetime.now().strftime("%Y/%m/%d")
-    day.mkdir(parents=True, exist_ok=True)
     ran = os.environ.get("FAKE_CODEX_RUNS_MODEL", model)
     context = json.dumps({"type": "turn_context", "payload": {"model": ran, "effort": effort}})
-    def session_meta(thread, parent=None):
-        return json.dumps({"type": "session_meta", "payload": {"id": thread, "parent_thread_id": parent}})
     if argv[:2] == ["exec", "review"]:
         (day / "rollout-a-fake-thread-1.jsonl").write_text(session_meta("fake-thread-1") + "\\n")
         (day / "rollout-b-fake-child-1.jsonl").write_text(
@@ -479,6 +496,14 @@ class DryRunTests(Base):
             code, _, _ = self.run_main("--dry-run", "--cd", str(repo), *args)
             self.assertEqual(code, cr.EXIT_USAGE, args)
 
+    def test_negative_timeouts_are_usage_errors(self):
+        for flag in ("--idle-timeout", "--timeout"):
+            with self.subTest(flag=flag), contextlib.redirect_stderr(io.StringIO()) as err:
+                with self.assertRaises(SystemExit) as raised:
+                    cr.main(["run", flag, "-1"])
+                self.assertEqual(raised.exception.code, cr.EXIT_USAGE)
+                self.assertIn(f"{flag}: must be non-negative", err.getvalue())
+
     def test_explicit_target_flags(self):
         repo = make_repo(self.tmp)
         plan = self.dry("--base", "main", cwd=repo)
@@ -491,6 +516,99 @@ class DryRunTests(Base):
         code, out, _ = self.run_main("run", "--dry-run", "--cd", str(repo))
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(out)["mode"], "diff")
+
+
+class ActivityTests(Base):
+    def append(self, path, *records):
+        with path.open("a") as output:
+            for record in records:
+                print(json.dumps(record), file=output)
+
+    def test_resume_baselines_old_parent_and_child_before_reading_new_bytes(self):
+        day = self.codex_home / "sessions/2000/01/01"
+        day.mkdir(parents=True)
+        parent, child, other = (day / f"rollout-{name}.jsonl" for name in ("parent", "child", "other"))
+        progress = {"type": "response_item", "payload": {"type": "reasoning"}}
+        for path, meta in ((parent, {"id": "T"}), (child, {"id": "C", "parent_thread_id": "T"}), (other, {"id": "X"})):
+            self.append(path, {"type": "session_meta", "payload": meta}, progress)
+        tracker = cr.TurnActivity(self.tmp / "events.jsonl", "T", ephemeral=False)
+        parent.touch()
+        self.append(other, progress)
+        self.assertIsNone(tracker.poll())
+        self.append(parent, {"type": "event_msg", "payload": {"type": "error"}},
+                    {"type": "event_msg", "payload": {"type": "item_completed", "item": {"type": "Error"}}})
+        self.assertIsNone(tracker.poll())
+        for path in (parent, child):
+            self.append(path, progress)
+            self.assertEqual(tracker.poll(), path.name)
+            self.assertIsNone(tracker.poll())
+
+    def test_appends_during_a_poll_wait_for_the_next_poll(self):
+        path = self.tmp / "events.jsonl"
+        self.append(path, {"type": "first"})
+        tail = cr.JsonlTail(path)
+        batch = tail.records()
+        self.assertEqual(next(batch), {"type": "first"})
+        self.append(path, {"type": "second"})
+        self.assertEqual(list(batch), [])
+        self.assertEqual(list(tail.records()), [{"type": "second"}])
+
+    def test_partial_records_and_late_thread_id(self):
+        events = self.tmp / "events.jsonl"
+        day = self.codex_home / "sessions" / dt.date.today().strftime("%Y/%m/%d")
+        day.mkdir(parents=True)
+        child = day / "rollout-child.jsonl"
+        tracker = cr.TurnActivity(events, None, ephemeral=False)
+        child.write_text('{"type":"session_meta","payload":{"id":"C","parent_thread_id":"T"}}')
+        events.write_text('{"type":"thread.started","thread_id":"T"}')
+        self.assertIsNone(tracker.poll())
+        with events.open("a") as output:
+            output.write("\n")
+        self.assertEqual(tracker.poll(), events.name)
+        with child.open("a") as output:
+            output.write('\n{"type":"response_item","payload":{"type":"function_call"}}')
+        self.assertIsNone(tracker.poll())
+        with child.open("a") as output:
+            output.write("\n")
+        self.assertEqual(tracker.poll(), child.name)
+        events.touch()
+        self.append(events, {"type": "turn.failed"}, {"type": "error"},
+                    {"type": "item.updated", "item": {"type": "error"}})
+        self.assertIsNone(tracker.poll())
+        for kind in ("turn.started", "item.started", "item.updated", "item.completed"):
+            self.append(events, {"type": kind, "item": {"type": "command_execution"}})
+            self.assertEqual(tracker.poll(), events.name)
+            self.assertIsNone(tracker.poll())
+
+    def test_monitor_rechecks_output_and_exit_on_deadline(self):
+        now = 0.0
+        proc = mock.Mock(returncode=None)
+        proc.poll.side_effect = lambda: proc.returncode
+
+        def wait(timeout):
+            nonlocal now
+            now += timeout
+            if now == 1:  # Activity arrives on the initial idle deadline.
+                self.append(self.tmp / "events.jsonl", {"type": "turn.started"})
+            if now == 2:  # The child exits on the total and renewed idle deadlines.
+                proc.returncode = 0
+            raise subprocess.TimeoutExpired("fake-codex", timeout)
+
+        proc.wait.side_effect = wait
+        with mock.patch.object(cr.time, "monotonic", side_effect=lambda: now), \
+             mock.patch.object(cr.subprocess, "Popen", return_value=proc), mock.patch.object(cr, "terminate") as terminate:
+            run = cr.run_monitored(["fake-codex"], self.tmp, None, self.tmp, timeout=2, idle_timeout=1)
+        terminate.assert_not_called()
+        self.assertEqual((run.reason, run.elapsed, run.idle, run.last_activity_source), (None, 2, 1, "events.jsonl"))
+
+    def test_interrupt_terminates_the_running_process(self):
+        proc = mock.Mock(returncode=None)
+        proc.poll.return_value = None
+        proc.wait.side_effect = KeyboardInterrupt
+        with mock.patch.object(cr.subprocess, "Popen", return_value=proc), mock.patch.object(cr, "terminate") as terminate:
+            with self.assertRaises(KeyboardInterrupt):
+                cr.run_monitored(["fake-codex"], self.tmp, None, self.tmp, timeout=0, idle_timeout=0)
+        terminate.assert_called_once_with(proc)
 
 
 class RunTests(Base):
@@ -512,6 +630,7 @@ class RunTests(Base):
         self.assertEqual({p.name for p in artifacts.iterdir()}, {"review.md", "meta.json", "events.jsonl", "stderr.log"})
         meta = json.loads((artifacts / "meta.json").read_text())
         self.assertEqual(meta["state"], "done")
+        self.assertEqual((meta["idle_timeout_s"], meta["timeout_s"]), (600, 7200))
         self.assertEqual(meta["thread_id"], "fake-thread-1")
         self.assertEqual(meta["observed"], [{"model": "gpt-6-luna", "effort": "low"}])
         self.assertEqual(meta["codex"]["version"], "codex-cli 9.9.9")
@@ -532,7 +651,6 @@ class RunTests(Base):
         self.assertNotIn("someone-elses-model", out)
 
     def test_observed_models_skips_stale_and_unrelated_rollouts(self):
-        import datetime as dt
         import time
 
         day = self.codex_home / "sessions" / dt.datetime.now().strftime("%Y/%m/%d")
@@ -592,11 +710,49 @@ class RunTests(Base):
 
     def test_timeout_stops_codex(self):
         with mock.patch.dict(os.environ, {"FAKE_CODEX_MODE": "sleep"}):
-            code, out, _ = self.run_main("--cd", str(self.repo), "--timeout", "1")
+            code, out, _ = self.run_main("--cd", str(self.repo), "--timeout", "1", "--idle-timeout", "0")
         self.assertEqual(code, cr.EXIT_TIMEOUT)
         self.assertIn("timed out after 1s", out)
         meta = json.loads((next((self.tmp / "artifacts").iterdir()) / "meta.json").read_text())
         self.assertEqual(meta["state"], "timeout")
+        self.assertEqual(meta["idle_timeout_s"], 0)
+        self.assertEqual(meta["last_activity_source"], "process start")
+
+    def test_idle_timeout_ignores_retries_and_heartbeat_with_unread_large_prompt(self):
+        with mock.patch.dict(os.environ, {"FAKE_CODEX_MODE": "retry"}):
+            code, out, _ = self.run_main("--cd", str(self.repo), "--timeout", "5", "--idle-timeout", "1",
+                                         "--focus", "x" * (1024 * 1024))
+        self.assertEqual(code, cr.EXIT_TIMEOUT)
+        self.assertIn("idle timeout after 1s", out)
+        self.assertRegex(out, r"running… elapsed [\d.]+s, idle [\d.]+s, last activity events.jsonl")
+        artifacts = next((self.tmp / "artifacts").iterdir())
+        meta = json.loads((artifacts / "meta.json").read_text())
+        self.assertEqual(meta["state"], "idle_timeout")
+        self.assertEqual((meta["idle_timeout_s"], meta["timeout_s"]), (1, 5))
+        self.assertGreaterEqual(meta["idle_s"], 1)
+        self.assertGreaterEqual(meta["duration_s"], meta["idle_s"])
+        self.assertEqual(meta["last_activity_source"], "events.jsonl")
+        self.assertEqual(meta["thread_id"], "fake-thread-1")
+        self.assertIn("retrying", (artifacts / "stderr.log").read_text())
+
+    def test_silent_finite_run_completes_with_idle_disabled(self):
+        with mock.patch.dict(os.environ, {"FAKE_CODEX_MODE": "quiet"}):
+            code, out, _ = self.run_main("--cd", str(self.repo), "--timeout", "3", "--idle-timeout", "0")
+        self.assertEqual(code, cr.EXIT_OK, out)
+
+    def test_only_non_ephemeral_matching_child_rollout_extends_idle_deadline(self):
+        for mode, flags, expected in (("child-rollout", [], "done"),
+                                      ("unrelated-rollout", [], "idle_timeout"),
+                                      ("child-rollout", ["--ephemeral"], "idle_timeout")):
+            directory = self.tmp / (mode + "".join(flags))
+            env = {"FAKE_CODEX_MODE": mode, "CODEX_HOME": str(directory / "codex-home")}
+            with self.subTest(mode=mode, flags=flags), mock.patch.dict(os.environ, env):
+                code, out, _ = self.run_main("--cd", str(self.repo), "--out-dir", str(directory),
+                                             "--timeout", "0", "--idle-timeout", "1", *flags)
+                self.assertEqual(code, cr.EXIT_OK if expected == "done" else cr.EXIT_TIMEOUT, out)
+                self.assertEqual(json.loads((directory / "meta.json").read_text())["state"], expected)
+                if expected == "done":
+                    self.assertIn("last activity rollout-live-child.jsonl", out)
 
     def test_logged_out_codex_is_a_setup_error(self):
         with mock.patch.dict(os.environ, {"FAKE_CODEX_LOGGED_OUT": "1"}):

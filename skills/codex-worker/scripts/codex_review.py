@@ -34,10 +34,10 @@ import signal
 import subprocess
 import sys
 import tempfile
-import threading
 import time
+from contextlib import ExitStack
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
 try:  # Python 3.11+
     import tomllib
@@ -49,7 +49,8 @@ REFERENCES_DIR = SKILL_DIR / "references"
 
 KNOWN_EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max", "ultra")
 EFFORT_SYNONYMS = {"extrahigh": "xhigh", "extra-high": "xhigh", "x-high": "xhigh", "x_high": "xhigh"}
-DEFAULT_TIMEOUT_SECS = 1800
+DEFAULT_IDLE_TIMEOUT_SECS = 600
+DEFAULT_TIMEOUT_SECS = 7200
 # Every run uses Codex's default speed tier. Without this, a `service_tier` in the user's Codex config (e.g. "ultrafast")
 # would apply to every worker and review run. Codex leaves a tier the model does not advertise out of the request, which
 # selects the default tier.
@@ -548,6 +549,14 @@ class EventSummary:
     turn_failed: bool = False
 
 
+def jsonl_object(line: Union[str, bytes]) -> dict:
+    try:
+        value = json.loads(line)
+    except ValueError:
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
 def parse_events(path: Path) -> EventSummary:
     summary = EventSummary()
     try:
@@ -555,12 +564,7 @@ def parse_events(path: Path) -> EventSummary:
     except OSError:
         return summary
     for line in lines:
-        try:
-            event = json.loads(line)
-        except ValueError:
-            continue
-        if not isinstance(event, dict):
-            continue
+        event = jsonl_object(line)
         kind = event.get("type")
         if kind == "thread.started":
             summary.thread_id = event.get("thread_id") or summary.thread_id
@@ -582,6 +586,14 @@ def parse_events(path: Path) -> EventSummary:
     return summary
 
 
+def matches_rollout(header: dict, thread_id: str) -> bool:
+    meta = header.get("payload")
+    return (
+        header.get("type") == "session_meta" and isinstance(meta, dict)
+        and thread_id in (meta.get("id"), meta.get("parent_thread_id"))
+    )
+
+
 def observed_models(thread_id: str, since: float) -> List[Dict[str, Optional[str]]]:
     """(model, effort) pairs Codex actually used, read from rollout `turn_context` records.
 
@@ -598,24 +610,19 @@ def observed_models(thread_id: str, since: float) -> List[Dict[str, Optional[str
                 if path.stat().st_mtime < since - 5:
                     continue
                 with path.open(encoding="utf-8", errors="replace") as handle:
-                    first = json.loads(handle.readline() or "{}")
-                    meta = first.get("payload") if isinstance(first, dict) else None
-                    if not isinstance(meta, dict) or thread_id not in (meta.get("id"), meta.get("parent_thread_id")):
+                    if not matches_rollout(jsonl_object(handle.readline()), thread_id):
                         continue
                     for line in handle:
                         if '"turn_context"' not in line:
                             continue
-                        try:
-                            record = json.loads(line)
-                        except ValueError:
-                            continue
-                        payload = record.get("payload") if isinstance(record, dict) else None
+                        record = jsonl_object(line)
+                        payload = record.get("payload")
                         if record.get("type") != "turn_context" or not isinstance(payload, dict):
                             continue
                         pair = {"model": payload.get("model"), "effort": payload.get("effort")}
                         if pair not in seen:
                             seen.append(pair)
-            except (OSError, ValueError):
+            except OSError:
                 continue
     return seen
 
@@ -638,6 +645,190 @@ def terminate(proc: subprocess.Popen) -> None:
         proc.wait()
     except ProcessLookupError:
         pass
+
+
+def timeout_seconds(value: str) -> int:
+    seconds = int(value)
+    if seconds < 0:
+        raise argparse.ArgumentTypeError("must be non-negative")
+    return seconds
+
+
+@dataclasses.dataclass
+class JsonlTail:
+    path: Path
+    offset: int = 0
+
+    def records(self) -> Iterator[dict]:
+        try:
+            end = self.path.stat().st_size
+            if end <= self.offset:
+                return
+            with self.path.open("rb") as stream:
+                stream.seek(self.offset)
+                while self.offset < end:
+                    line = stream.readline(end - self.offset)
+                    if not line.endswith(b"\n"):
+                        break  # The writer can finish this record before the next poll.
+                    self.offset += len(line)
+                    yield jsonl_object(line)
+        except FileNotFoundError:
+            return
+
+
+def error_item(record: dict) -> bool:
+    item = record.get("item")
+    return isinstance(item, dict) and item.get("type") in ("error", "Error")
+
+
+def rollout_progress(record: dict) -> bool:
+    if record.get("type") in ("token_usage_record", "compacted"):
+        return True
+    payload = record.get("payload")
+    if not isinstance(payload, dict):
+        return False
+    kind = payload.get("type")
+    if record.get("type") == "response_item":
+        return isinstance(kind, str) and (
+            kind in ("message", "agent_message", "reasoning", "tool_search_output")
+            or kind.endswith(("_call", "_call_output"))
+        )
+    return (
+        record.get("type") == "event_msg" and not error_item(payload)
+        and kind in ("item_started", "item_completed", "task_started", "token_count")
+    )
+
+
+class TurnActivity:
+    def __init__(self, events: Path, thread_id: Optional[str], ephemeral: bool):
+        self.events = JsonlTail(events)
+        self.thread_id = thread_id
+        self.sessions = codex_home() / "sessions"
+        self.ephemeral = ephemeral
+        self.start_day = dt.date.today()
+        self.baselines: Dict[Path, int] = {}
+        self.checked: set[Path] = set()
+        self.rollouts: List[JsonlTail] = []
+        if not ephemeral:
+            # A resumed turn can append to a rollout under its original creation date.
+            paths = self.sessions.glob("*/*/*/rollout-*.jsonl") if thread_id else self.day_files(self.start_day)
+            for path in paths:
+                try:
+                    self.baselines[path] = path.stat().st_size
+                except FileNotFoundError:
+                    continue
+
+    def day_files(self, day: dt.date) -> Iterator[Path]:
+        return (self.sessions / day.strftime("%Y/%m/%d")).glob("rollout-*.jsonl")
+
+    def discover_rollouts(self, thread_id: str) -> None:
+        candidates = set(self.baselines)
+        for day in {self.start_day, dt.date.today()}:
+            candidates.update(self.day_files(day))
+        for path in candidates - self.checked:
+            try:
+                with path.open("rb") as stream:
+                    line = stream.readline()
+            except OSError:
+                continue
+            if not line.endswith(b"\n"):
+                continue  # session_meta may still be in flight.
+            self.checked.add(path)
+            offset = self.baselines.pop(path, len(line))
+            if matches_rollout(jsonl_object(line), thread_id):
+                self.rollouts.append(JsonlTail(path, offset))
+
+    def poll(self) -> Optional[str]:
+        source = None
+        for event in self.events.records():
+            kind = event.get("type")
+            if kind == "thread.started":
+                self.thread_id = event.get("thread_id") or self.thread_id
+            if not error_item(event) and kind in (
+                "thread.started", "turn.started", "item.started", "item.updated", "item.completed",
+            ):
+                source = self.events.path.name
+        if not self.ephemeral and self.thread_id:
+            self.discover_rollouts(self.thread_id)
+            for rollout in self.rollouts:
+                for record in rollout.records():
+                    if rollout_progress(record):
+                        source = rollout.path.name
+        return source
+
+
+def activity_details(elapsed: float, idle: float, source: str) -> str:
+    return f"elapsed {elapsed:.1f}s, idle {idle:.1f}s, last activity {source}"
+
+
+@dataclasses.dataclass
+class MonitoredRun:
+    returncode: int
+    reason: Optional[str]
+    elapsed: float
+    idle: float
+    last_activity_source: str
+
+    def timeout_message(self, timeout: int, idle_timeout: int) -> str:
+        details = activity_details(self.elapsed, self.idle, self.last_activity_source)
+        if self.reason == "idle_timeout":
+            return f"Codex idle timeout after {idle_timeout}s without activity ({details})"
+        return f"Codex timed out after {timeout}s total ({details})"
+
+
+def run_monitored(argv: List[str], cwd: Path, prompt: Optional[bytes], out_dir: Path, *,
+                  timeout: int, idle_timeout: int, thread_id: Optional[str] = None,
+                  ephemeral: bool = False, heartbeat: float = 0) -> MonitoredRun:
+    events_path = out_dir / "events.jsonl"
+    with ExitStack() as files:
+        events = files.enter_context(events_path.open("wb"))
+        errors = files.enter_context((out_dir / "stderr.log").open("wb"))
+        if prompt is None:
+            stdin = subprocess.DEVNULL
+        else:
+            prompt_file = files.enter_context(tempfile.TemporaryFile())
+            prompt_file.write(prompt)
+            prompt_file.flush()
+            prompt_file.seek(0)
+            stdin = prompt_file
+
+        activity = TurnActivity(events_path, thread_id, ephemeral)
+        started = last_activity = time.monotonic()
+        source = "process start"
+        deadline = started + timeout if timeout else float("inf")
+        next_beat = started + heartbeat if heartbeat > 0 else float("inf")
+        poll_interval = min(1.0, idle_timeout / 4) if idle_timeout else 1.0
+        reason = None
+        try:
+            proc = subprocess.Popen(argv, cwd=cwd, stdin=stdin, stdout=events, stderr=errors, start_new_session=True)
+        except OSError as exc:
+            raise SetupError(f"cannot execute {argv[0]}: {exc}") from exc
+        try:
+            while True:
+                # A wait can expire just as Codex writes an event or exits. Check both before stopping it.
+                now = time.monotonic()
+                progress = activity.poll()
+                if progress:
+                    last_activity, source = now, progress
+                elapsed, idle = now - started, now - last_activity
+                if proc.poll() is not None:
+                    break
+                idle_deadline = last_activity + idle_timeout if idle_timeout else float("inf")
+                if now >= deadline or now >= idle_deadline:
+                    reason = "timeout" if now >= deadline else "idle_timeout"
+                    break
+                if now >= next_beat:
+                    log(f"running… {activity_details(elapsed, idle, source)}")
+                    next_beat = now + heartbeat
+                wake = min(now + poll_interval, deadline, idle_deadline, next_beat)
+                try:
+                    proc.wait(timeout=max(0, wake - time.monotonic()))
+                except subprocess.TimeoutExpired:
+                    continue
+        finally:
+            if proc.returncode is None:
+                terminate(proc)
+    return MonitoredRun(proc.returncode, reason, elapsed, idle, source)
 
 
 def _raise_interrupt(signum, frame):  # noqa: ARG001
@@ -781,10 +972,12 @@ def cmd_run(args: argparse.Namespace) -> int:
         "argv": argv,
         "cwd": str(cwd),
         "ephemeral": bool(args.ephemeral),
+        "timeout_s": args.timeout,
+        "idle_timeout_s": args.idle_timeout,
         "started_at": started_at.isoformat(timespec="seconds"),
     }
     write_json(out_dir / "meta.json", meta)
-    return run_codex(argv, cwd, prompt, out_dir, args.timeout, meta, resolved)
+    return run_codex(argv, cwd, prompt, out_dir, args.timeout, args.idle_timeout, meta, resolved)
 
 
 def run_codex(
@@ -793,73 +986,40 @@ def run_codex(
     stdin_text: Optional[str],
     out_dir: Path,
     timeout: int,
+    idle_timeout: int,
     meta: Dict[str, object],
     resolved: Resolved,
 ) -> int:
     events_path, stderr_path, review_path = out_dir / "events.jsonl", out_dir / "stderr.log", out_dir / "review.md"
-    beat = float(os.environ.get("CODEX_REVIEW_HEARTBEAT") or 30)
-    started = time.time()
-    stop_beat = threading.Event()
-    timed_out = False
+    since = time.time()  # Rollout mtimes use wall time.
+    started = time.monotonic()
     previous_handlers = {sig: signal.signal(sig, _raise_interrupt) for sig in (signal.SIGTERM, signal.SIGHUP)}
-
-    def heartbeat() -> None:
-        while not stop_beat.wait(beat):
-            log(f"running… {int(time.time() - started)}s")
-
-    proc: Optional[subprocess.Popen] = None
     try:
-        with events_path.open("wb") as events, stderr_path.open("wb") as errors:
-            try:
-                proc = subprocess.Popen(
-                    argv,
-                    cwd=str(cwd),
-                    stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
-                    stdout=events,
-                    stderr=errors,
-                    start_new_session=True,
-                )
-            except OSError as exc:
-                raise SetupError(f"cannot execute {argv[0]}: {exc}")
-            threading.Thread(target=heartbeat, daemon=True).start()
-            if stdin_text is not None and proc.stdin is not None:
-                try:
-                    proc.stdin.write(stdin_text.encode("utf-8"))
-                    proc.stdin.close()
-                except BrokenPipeError:
-                    pass  # codex died early; its exit code and stderr tell the story
-            deadline = started + timeout if timeout else None
-            while True:
-                try:
-                    proc.wait(timeout=1.0)
-                    break
-                except subprocess.TimeoutExpired:
-                    if deadline and time.time() > deadline:
-                        timed_out = True
-                        terminate(proc)
-                        break
+        run = run_monitored(
+            argv, cwd, stdin_text.encode("utf-8") if stdin_text is not None else None, out_dir,
+            timeout=timeout, idle_timeout=idle_timeout, ephemeral=bool(meta["ephemeral"]),
+            heartbeat=float(os.environ.get("CODEX_REVIEW_HEARTBEAT") or 30),
+        )
     except KeyboardInterrupt:
-        if proc is not None:
-            terminate(proc)
-        meta.update(state="interrupted", duration_s=round(time.time() - started, 1))
+        meta.update(state="interrupted", duration_s=round(time.monotonic() - started, 1))
         write_json(out_dir / "meta.json", meta)
         log("interrupted; codex was stopped")
         return EXIT_INTERRUPTED
     finally:
-        stop_beat.set()
         for sig, handler in previous_handlers.items():
             signal.signal(sig, handler)
 
-    duration = round(time.time() - started, 1)
+    duration = round(run.elapsed, 1)
     summary = parse_events(events_path)
     review_text = review_path.read_text(encoding="utf-8").strip() if review_path.exists() else ""
     if not review_text and summary.last_agent_message and summary.last_agent_message.strip():
         review_text = summary.last_agent_message.strip()
         review_path.write_text(review_text + "\n", encoding="utf-8")
-    observed = observed_models(summary.thread_id, started) if summary.thread_id and not meta.get("ephemeral") else []
+    observed = observed_models(summary.thread_id, since) if summary.thread_id and not meta["ephemeral"] else []
     # `exec review` does its work in a child thread, so the parent's usage block is all zeros: don't report it.
     usage = summary.usage if summary.usage and any(isinstance(v, (int, float)) and v for v in summary.usage.values()) else None
-    meta.update(thread_id=summary.thread_id, duration_s=duration, exit_code=proc.returncode if proc else None, usage=usage)
+    meta.update(thread_id=summary.thread_id, duration_s=duration, idle_s=round(run.idle, 1),
+                last_activity_source=run.last_activity_source, exit_code=run.returncode, usage=usage)
     meta["observed"] = observed
 
     mismatch = None
@@ -867,16 +1027,16 @@ def run_codex(
         mismatch = f"requested model {resolved.model} but Codex ran {', '.join(str(p.get('model')) for p in observed)}"
         meta["warning"] = mismatch
 
-    if timed_out:
-        meta["state"] = "timeout"
+    if run.reason:
+        meta["state"] = run.reason
         write_json(out_dir / "meta.json", meta)
-        log(f"timed out after {timeout}s; codex was stopped (partial output in {out_dir})")
+        log(f"{run.timeout_message(timeout, idle_timeout)}. Partial output in {out_dir}")
         return EXIT_TIMEOUT
-    if proc is None or proc.returncode != 0 or not review_text:
+    if run.returncode != 0 or not review_text:
         meta["state"] = "failed"
         write_json(out_dir / "meta.json", meta)
-        if proc is not None and proc.returncode != 0:
-            reason = f"codex exited with status {proc.returncode}"
+        if run.returncode != 0:
+            reason = f"codex exited with status {run.returncode}"
         else:
             reason = "codex finished without producing review text"
         log(f"FAILED: {reason}")
@@ -1003,7 +1163,10 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--model", help="model slug, fuzzy name (e.g. 'sol'), or alias")
     run.add_argument("--effort", help="reasoning effort (low, medium, high, xhigh, max, ...)")
     run.add_argument("--ephemeral", action="store_true", help="do not persist the Codex session")
-    run.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECS, help="seconds before codex is stopped (0 = none)")
+    run.add_argument("--timeout", type=timeout_seconds, default=DEFAULT_TIMEOUT_SECS,
+                     help="total seconds allowed (default %(default)s, 0 = unlimited)")
+    run.add_argument("--idle-timeout", type=timeout_seconds, default=DEFAULT_IDLE_TIMEOUT_SECS,
+                     help="seconds without activity (default %(default)s, 0 = unlimited)")
     run.add_argument("--out-dir", help="directory for review.md, meta.json and logs")
     run.add_argument("--cd", help="run in this directory instead of the current one")
     run.add_argument("--dry-run", action="store_true", help="print the resolved command and prompt without running codex")

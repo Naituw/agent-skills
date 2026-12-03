@@ -6,13 +6,13 @@ import hashlib
 import json
 import os
 import signal
-import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
 from codex_review import (
-    DEFAULT_TIMEOUT_SECS, SERVICE_TIER_OVERRIDE, ReviewError, codex_home, find_codex, parse_events, tail, terminate,
+    DEFAULT_IDLE_TIMEOUT_SECS, DEFAULT_TIMEOUT_SECS, SERVICE_TIER_OVERRIDE, ReviewError,
+    codex_home, find_codex, parse_events, run_monitored, tail, timeout_seconds,
 )
 
 
@@ -66,26 +66,18 @@ def run_turn(args, prompt, result, directory):
     argv += SERVICE_TIER_OVERRIDE
     argv += ["--json", "--output-schema", str(SCHEMA), "-o", str(final), "--skip-git-repo-check", "-"]
 
-    failure = None
-    with events.open("wb") as stdout, errors.open("wb") as stderr:
-        proc = subprocess.Popen(
-            argv, cwd=result["cwd"], stdin=subprocess.PIPE, stdout=stdout, stderr=stderr,
-            start_new_session=True,
+    try:
+        run = run_monitored(
+            argv, Path(result["cwd"]), f"{prompt}\n\n{TURN_INSTRUCTION}".encode("utf-8"), directory,
+            timeout=args.timeout, idle_timeout=args.idle_timeout, thread_id=args.thread_id,
         )
-        try:
-            proc.communicate(f"{prompt}\n\n{TURN_INSTRUCTION}".encode("utf-8"), timeout=args.timeout or None)
-        except subprocess.TimeoutExpired:
-            terminate(proc)
-            failure = f"Codex timed out after {args.timeout} seconds."
-        except KeyboardInterrupt:
-            terminate(proc)
-            failure = "Codex was interrupted."
-
-    summary = parse_events(events)
-    result["thread_id"] = summary.thread_id or args.thread_id
-    if failure:
-        raise ValueError(failure)
-    if proc.returncode or summary.turn_failed:
+    finally:
+        summary = parse_events(events)
+        result["thread_id"] = summary.thread_id or args.thread_id
+    if run.reason:
+        result["reason"] = run.reason
+        raise ValueError(run.timeout_message(args.timeout, args.idle_timeout))
+    if run.returncode or summary.turn_failed:
         detail = "\n".join(summary.errors[-3:]) or tail(errors, 5)
         raise ValueError(detail or "Codex did not complete the turn.")
     if not result["thread_id"]:
@@ -127,15 +119,16 @@ def main():
         )
         action.add_argument("--model", help="Codex model ID")
         action.add_argument("--effort", help="Codex reasoning effort")
-        action.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECS, help="seconds to wait (0 = no limit)")
+        action.add_argument("--timeout", type=timeout_seconds, default=DEFAULT_TIMEOUT_SECS,
+                            help="total seconds allowed (default %(default)s, 0 = unlimited)")
+        action.add_argument("--idle-timeout", type=timeout_seconds, default=DEFAULT_IDLE_TIMEOUT_SECS,
+                            help="seconds without activity (default %(default)s, 0 = unlimited)")
         if command == "reply":
             action.add_argument("thread_id", help="thread ID returned by start or reply")
         else:
             action.set_defaults(thread_id=None)
         action.add_argument("prompt", help="task or follow-up (use - to read stdin)")
     args = parser.parse_args()
-    if args.timeout < 0:
-        parser.error("--timeout must be non-negative")
     sandbox = args.sandbox or ("workspace-write" if args.write else "read-only")
     if args.add_dirs and sandbox != "workspace-write":
         parser.error("--add-dir requires workspace-write (--write or --sandbox workspace-write)")
@@ -152,10 +145,12 @@ def main():
         if args.thread_id:
             saved = thread_settings(args.thread_id)
             result.update(model=args.model or saved.get("model"), effort=args.effort or saved.get("effort"))
-        with tempfile.TemporaryDirectory(prefix="codex-worker-") as directory:
-            run_turn(args, prompt, result, Path(directory))
-        if args.model or args.effort:
-            save_thread_settings(result["thread_id"], result["model"], result["effort"])
+        try:
+            with tempfile.TemporaryDirectory(prefix="codex-worker-") as directory:
+                run_turn(args, prompt, result, Path(directory))
+        finally:
+            if result["thread_id"] and (args.model is not None or args.effort is not None):
+                save_thread_settings(result["thread_id"], result["model"], result["effort"])
     except (OSError, ReviewError, ValueError) as exc:
         result.update(status="failed", message=str(exc))
     except KeyboardInterrupt:

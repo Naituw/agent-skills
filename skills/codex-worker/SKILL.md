@@ -10,7 +10,16 @@ Run these commands with a signed-in Codex CLI. Resolve script paths from this sk
 - Start a task with `python3 scripts/codex_worker.py start --cd DIR --model MODEL_ID --effort EFFORT - <<'EOF'` (or pass a short `"TASK"` directly; `-` reads stdin so multi-line prompts, quotes, and backticks are not expanded by the shell). Choose the model and effort using the [model guidance](#model). Include the relevant scope and expected result.
 - Continue with `python3 scripts/codex_worker.py reply --cd DIR THREAD_ID - <<'EOF'` (or `"FOLLOW-UP"`). Use the returned directory and thread ID to answer a question or give Codex more work.
 
-Both commands default to read-only. Add `--write` on turns where Codex should edit the workspace, plus repeatable `--add-dir DIR` for extra writable directories outside `--cd`. For turns that require host tools or system services blocked by `workspace-write` (e.g., `xcodebuild` / `CoreSimulator`), you may pass `--sandbox danger-full-access` explicitly on that turn; note that this lowers safety by removing sandbox isolation, so pass it only when strictly necessary and prefer read-only or `--write` (+ `--add-dir`) otherwise. Sandbox flags are per-turn and are not persisted across turns. Each turn returns JSON with `thread_id`, `cwd`, `status` (`completed`, `needs_input`, or `failed`), and `message`.
+Both commands default to read-only. Add `--write` on turns where Codex should edit the workspace, plus repeatable `--add-dir DIR` for extra writable directories outside `--cd`. For turns that require host tools or system services blocked by `workspace-write` (e.g., `xcodebuild` / `CoreSimulator`), you may pass `--sandbox danger-full-access` explicitly on that turn; note that this lowers safety by removing sandbox isolation, so pass it only when strictly necessary and prefer read-only or `--write` (+ `--add-dir`) otherwise. Sandbox flags are per-turn and are not persisted across turns. Each turn returns JSON with `thread_id`, `cwd`, `status` (`completed`, `needs_input`, or `failed`), and `message` (plus `reason` = `idle_timeout` or `timeout` when timed out).
+
+## Timeouts
+
+Both `codex_worker.py` (`start` / `reply`) and `codex_review.py run` enforce two independent timeouts:
+
+- `--idle-timeout` (default `600`s / 10 min): stops a stalled session when neither `events.jsonl` nor the matching rollout transcript records substantive progress (tool calls, reasoning, item events, or compaction). `stderr` noise and error-only retries do not reset it.
+- `--timeout` (default `7200`s / 2 hours): total wall-clock cap for active runs.
+
+Pass `0` to either flag to disable that clock independently (for example, raise `--idle-timeout` or pass `--idle-timeout 0` with a finite `--timeout` when expecting a single silent step like a very long build). Timed-out turns preserve `thread_id` (and saved model/effort settings) so you can continue with `reply`.
 
 ## Async & parallel runs
 

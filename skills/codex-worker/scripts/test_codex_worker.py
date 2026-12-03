@@ -6,6 +6,7 @@ import io
 import json
 import os
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -16,21 +17,37 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import codex_worker as cw  # noqa: E402
 
 
-FAKE_CODEX = """#!/usr/bin/env python3
-import json, os, sys
+FAKE_CODEX = """#!__PYTHON__
+import json, os, sys, time
 from pathlib import Path
 
 args = sys.argv[1:]
 record = Path(os.environ["FAKE_CODEX_RECORD"])
 record.write_text(json.dumps({"argv": args, "cwd": os.getcwd()}), encoding="utf-8")
+mode = os.environ.get("FAKE_CODEX_MODE")
+if mode != "resume-rollout":
+    print(json.dumps({"type": "thread.started", "thread_id": "thread-123"}), flush=True)
+if mode in ("retry", "active", "resume-rollout"):
+    for i in range(20):
+        if mode == "retry":
+            print("reconnecting", file=sys.stderr, flush=True)
+            print(json.dumps({"type": "item.completed", "item": {"type": "error"}}), flush=True)
+        elif mode == "active":
+            print(json.dumps({"type": "item.updated", "item": {"type": "todo_list"}}), flush=True)
+        else:
+            with open(os.environ["FAKE_ROLLOUT"], "a") as rollout:
+                print(json.dumps({"type": "response_item", "payload": {"type": "function_call_output"}}), file=rollout)
+        time.sleep(0.12)
+if mode == "fail":
+    print(json.dumps({"type": "turn.failed", "error": {"message": "failed turn"}}))
+    sys.exit(1)
 out_idx = args.index("-o") + 1
 Path(args[out_idx]).write_text(
     json.dumps({"status": "completed", "message": "ok"}),
     encoding="utf-8",
 )
-print(json.dumps({"type": "thread.started", "thread_id": "thread-123"}))
 print(json.dumps({"type": "turn.completed"}))
-"""
+""".replace("__PYTHON__", sys.executable)
 
 
 class CodexWorkerTests(unittest.TestCase):
@@ -71,6 +88,64 @@ class CodexWorkerTests(unittest.TestCase):
         argv = self.recorded_argv()
         self.assertEqual(argv[:3], ["exec", "-s", "read-only"])
         self.assertNotIn("--add-dir", argv)
+
+    def test_idle_timeout_preserves_thread_and_settings_with_unread_large_prompt(self):
+        result = subprocess.run(
+            [sys.executable, str(Path(cw.__file__)), "start", "--cd", str(self.work), "--timeout", "0",
+             "--idle-timeout", "1", "--model", "selected-model", "--effort", "max", "-"],
+            input="x" * (1024 * 1024), text=True, capture_output=True, timeout=8,
+            env=dict(os.environ, **self.env, FAKE_CODEX_MODE="retry"),
+        )
+        self.assertEqual(result.returncode, 1, result.stderr)
+        failed = json.loads(result.stdout)
+        self.assertEqual((failed["status"], failed["reason"], failed["thread_id"]), ("failed", "idle_timeout", "thread-123"))
+        for detail in ("idle timeout", "elapsed", "idle", "last activity events.jsonl"):
+            self.assertIn(detail, failed["message"])
+        code, _, _ = self.run_cli("reply", "--timeout", "0", "--idle-timeout", "0", failed["thread_id"], "continue")
+        self.assertEqual(code, 0)
+        self.assertIn("selected-model", self.recorded_argv())
+        self.assertIn('model_reasoning_effort="max"', self.recorded_argv())
+
+    def test_failed_turn_also_saves_explicit_settings(self):
+        self.env["FAKE_CODEX_MODE"] = "fail"
+        code, out, _ = self.run_cli("start", "--effort", "high", "try")
+        self.assertEqual(code, 1)
+        failed = json.loads(out)
+        self.assertNotIn("reason", failed)
+        self.assertEqual(failed["message"], "failed turn")
+        with mock.patch.dict(os.environ, self.env):
+            self.assertEqual(cw.thread_settings(failed["thread_id"]), {"model": None, "effort": "high"})
+
+    def test_periodic_events_extend_only_idle_deadline(self):
+        self.env["FAKE_CODEX_MODE"] = "active"
+        for total, code_expected in (("0", 0), ("2", 1)):
+            with self.subTest(total=total):
+                code, out, _ = self.run_cli("start", "--idle-timeout", "1", "--timeout", total, "work")
+                self.assertEqual(code, code_expected, out)
+                result = json.loads(out)
+                if code_expected:
+                    self.assertEqual(result["reason"], "timeout")
+                    self.assertIn("2s total", result["message"])
+                else:
+                    self.assertEqual(result["status"], "completed")
+                    self.assertNotIn("reason", result)
+
+    def test_reply_follows_growth_in_original_rollout_without_new_thread_event(self):
+        path = Path(self.env["CODEX_HOME"]) / "sessions/2001/01/01/rollout-original.jsonl"
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps({"type": "session_meta", "payload": {"id": "thread-123"}}) + "\n")
+        self.env.update(FAKE_CODEX_MODE="resume-rollout", FAKE_ROLLOUT=str(path))
+        code, out, _ = self.run_cli("reply", "--idle-timeout", "1", "--timeout", "0", "thread-123", "continue")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(json.loads(out)["thread_id"], "thread-123")
+
+    def test_negative_timeouts_rejected_on_start_and_reply(self):
+        for command, positional in (("start", ["task"]), ("reply", ["thread-123", "task"])):
+            for flag in ("--idle-timeout", "--timeout"):
+                with self.subTest(command=command, flag=flag):
+                    code, _, err = self.run_cli(command, flag, "-1", *positional)
+                    self.assertEqual(code, 2)
+                    self.assertIn(f"{flag}: must be non-negative", err)
 
     def test_every_turn_pins_the_default_service_tier(self):
         tier = 'service_tier="default"'
