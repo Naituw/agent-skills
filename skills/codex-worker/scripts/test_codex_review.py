@@ -358,6 +358,26 @@ class ResolveModelTests(Base):
         self.assertEqual((r.model, r.effort), ("whatever", "high"))
         self.assertTrue(r.notes)
 
+    def test_tier_resolution_respects_quota_mode_and_precedence(self):
+        # Default quota mode is normal
+        r = self.resolve(tier_arg="high")
+        self.assertEqual((r.model, r.effort, r.model_source), ("gpt-6-astra", "xhigh", "tier:high@normal"))
+
+        cr.save_quota_mode("low")
+        r_save = self.resolve(tier_arg="高")
+        self.assertEqual((r_save.model, r_save.effort, r_save.model_source), ("gpt-6.1-sol", "max", "tier:high@save"))
+
+        cr.save_quota_mode("high")
+        r_burn = self.resolve(tier_arg="mid")
+        self.assertEqual((r_burn.model, r_burn.effort, r_burn.model_source), ("gpt-6-astra", "xhigh", "tier:mid@burn"))
+
+        # Explicit model/effort overrides --tier, while --tier overrides saved config default
+        cfg = {"default": "gpt-6-luna:low", "aliases": {}}
+        r_tier_over_default = self.resolve(cfg=cfg, tier_arg="max")
+        self.assertEqual((r_tier_over_default.model, r_tier_over_default.effort), ("gpt-6-astra", "max"))
+        r_explicit_wins = self.resolve(model="gpt-6-luna", effort="low", cfg=cfg, tier_arg="max")
+        self.assertEqual((r_explicit_wins.model, r_explicit_wins.effort), ("gpt-6-luna", "low"))
+
 
 class TargetTests(Base):
     def test_dirty_tree_means_uncommitted(self):

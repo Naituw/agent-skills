@@ -208,6 +208,151 @@ class CodexWorkerTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("--add-dir requires workspace-write", err)
 
+    def _write_catalogue(self):
+        codex_home = Path(self.env["CODEX_HOME"])
+        codex_home.mkdir(parents=True, exist_ok=True)
+        (codex_home / "models_cache.json").write_text(
+            json.dumps({
+                "models": [
+                    {
+                        "slug": "gpt-6.2-sol",
+                        "display_name": "gpt-6.2-sol",
+                        "visibility": "list",
+                        "priority": 1,
+                        "default_reasoning_level": "low",
+                        "supported_reasoning_levels": [
+                            {"effort": e} for e in ("low", "medium", "high", "xhigh", "max", "ultra")
+                        ],
+                    },
+                    {
+                        "slug": "gpt-6.2-astra",
+                        "display_name": "gpt-6.2-astra",
+                        "visibility": "list",
+                        "priority": 2,
+                        "default_reasoning_level": "low",
+                        "supported_reasoning_levels": [
+                            {"effort": e} for e in ("low", "medium", "high", "xhigh", "max", "ultra")
+                        ],
+                    },
+                    {
+                        "slug": "gpt-6.1-sol",
+                        "display_name": "gpt-6.1-sol",
+                        "visibility": "list",
+                        "priority": 5,
+                        "default_reasoning_level": "low",
+                        "supported_reasoning_levels": [{"effort": "xhigh"}, {"effort": "max"}],
+                    },
+                ]
+            }),
+            encoding="utf-8",
+        )
+
+    def test_quota_subcommand_aliases_and_persistence(self):
+        self._write_catalogue()
+        code, out, _ = self.run_cli("quota", "--json")
+        self.assertEqual(code, 0)
+        data = json.loads(out)
+        self.assertEqual(data["mode"], "normal")
+        self.assertEqual(data["tiers"]["mid"], {"model": "gpt-6.2-sol", "effort": "xhigh"})
+        self.assertEqual(data["tiers"]["high"], {"model": "gpt-6.2-astra", "effort": "xhigh"})
+        self.assertEqual(data["tiers"]["max"], {"model": "gpt-6.2-astra", "effort": "max"})
+
+        for raw, canonical in (
+            ("low", "save"),
+            ("limited", "save"),
+            ("save", "save"),
+            ("HIGH", "burn"),
+            ("abundant", "burn"),
+            ("burn", "burn"),
+            ("default", "normal"),
+            ("balanced", "normal"),
+        ):
+            with self.subTest(raw=raw):
+                code, out, err = self.run_cli("quota", raw, "--json")
+                self.assertEqual(code, 0, err)
+                data = json.loads(out)
+                self.assertEqual(data["mode"], canonical)
+                self.assertEqual(data["saved"], canonical)
+
+        code, _, err = self.run_cli("quota", "bogus")
+        self.assertEqual(code, 2)
+        self.assertIn("unknown quota mode", err)
+
+    def test_start_and_reply_tier_resolution_across_quota_modes(self):
+        self._write_catalogue()
+        expected = {
+            "save": {
+                "mid": ("gpt-6.2-sol", "xhigh"),
+                "high": ("gpt-6.2-sol", "max"),
+                "max": ("gpt-6.2-astra", "xhigh"),
+            },
+            "normal": {
+                "mid": ("gpt-6.2-sol", "xhigh"),
+                "high": ("gpt-6.2-astra", "xhigh"),
+                "max": ("gpt-6.2-astra", "max"),
+            },
+            "burn": {
+                "mid": ("gpt-6.2-astra", "xhigh"),
+                "high": ("gpt-6.2-astra", "max"),
+                "max": ("gpt-6.2-astra", "max"),
+            },
+        }
+        for mode, mapping in expected.items():
+            code, _, err = self.run_cli("quota", mode)
+            self.assertEqual(code, 0, err)
+            for tier, (exp_model, exp_effort) in mapping.items():
+                with self.subTest(mode=mode, tier=tier):
+                    code, out, _ = self.run_cli("start", "--cd", str(self.work), "--tier", tier, "do task")
+                    self.assertEqual(code, 0, out)
+                    res = json.loads(out)
+                    self.assertEqual((res["model"], res["effort"]), (exp_model, exp_effort))
+                    argv = self.recorded_argv()
+                    self.assertIn(exp_model, argv)
+                    self.assertIn(f'model_reasoning_effort="{exp_effort}"', argv)
+
+        # Chinese tier aliases & reply preserving saved tier-resolved settings
+        self.run_cli("quota", "low")
+        code, out, _ = self.run_cli("start", "--cd", str(self.work), "--tier", "高", "plan")
+        self.assertEqual(code, 0, out)
+        res = json.loads(out)
+        self.assertEqual((res["model"], res["effort"]), ("gpt-6.2-sol", "max"))
+
+        # Even if quota switches to burn, plain reply reuses thread's saved model/effort
+        self.run_cli("quota", "burn")
+        code, out, _ = self.run_cli("reply", "--cd", str(self.work), res["thread_id"], "continue")
+        self.assertEqual(code, 0, out)
+        res2 = json.loads(out)
+        self.assertEqual((res2["model"], res2["effort"]), ("gpt-6.2-sol", "max"))
+
+        # Explicit --tier on reply updates the thread under the new quota mode
+        code, out, _ = self.run_cli("reply", "--cd", str(self.work), "--tier", "中", res["thread_id"], "upgrade")
+        self.assertEqual(code, 0, out)
+        res3 = json.loads(out)
+        self.assertEqual((res3["model"], res3["effort"]), ("gpt-6.2-astra", "xhigh"))
+
+    def test_explicit_model_or_effort_overrides_tier_and_env_overrides_file(self):
+        self._write_catalogue()
+        self.run_cli("quota", "save")
+        code, out, _ = self.run_cli(
+            "start", "--cd", str(self.work), "--tier", "mid", "--effort", "low", "quick"
+        )
+        self.assertEqual(code, 0, out)
+        res = json.loads(out)
+        self.assertEqual((res["model"], res["effort"]), ("gpt-6.2-sol", "low"))
+
+        self.env["CODEX_QUOTA_MODE"] = "high"
+        code, out, _ = self.run_cli("start", "--cd", str(self.work), "--tier", "mid", "heavy")
+        self.assertEqual(code, 0, out)
+        res = json.loads(out)
+        self.assertEqual((res["model"], res["effort"]), ("gpt-6.2-astra", "xhigh"))
+
+    def test_tier_without_model_cache_fails_cleanly(self):
+        code, out, _ = self.run_cli("start", "--cd", str(self.work), "--tier", "high", "task")
+        self.assertEqual(code, 1)
+        res = json.loads(out)
+        self.assertEqual(res["status"], "failed")
+        self.assertIn("no model catalogue found", res["message"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)

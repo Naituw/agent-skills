@@ -7,7 +7,7 @@ description: Delegate coding, investigation, or independent code and design revi
 
 Run these commands with a signed-in Codex CLI. Resolve script paths from this skill's folder.
 
-- Start a task with `python3 scripts/codex_worker.py start --cd DIR --model MODEL_ID --effort EFFORT - <<'EOF'` (or pass a short `"TASK"` directly; `-` reads stdin so multi-line prompts, quotes, and backticks are not expanded by the shell). Choose the model and effort using the [model guidance](#model). Include the relevant scope and expected result.
+- Start a task with `python3 scripts/codex_worker.py start --cd DIR --tier TIER - <<'EOF'` (or pass a short `"TASK"` directly; `-` reads stdin so multi-line prompts, quotes, and backticks are not expanded by the shell). Choose `--tier` (`mid`, `high`, or `max`)—or `--model` / `--effort` when the user specifies them—using the [model guidance](#model). Include the relevant scope and expected result.
 - Continue with `python3 scripts/codex_worker.py reply --cd DIR THREAD_ID - <<'EOF'` (or `"FOLLOW-UP"`). Use the returned directory and thread ID to answer a question or give Codex more work.
 
 Both commands default to read-only. Add `--write` on turns where Codex should edit the workspace, plus repeatable `--add-dir DIR` for extra writable directories outside `--cd`. For turns that require host tools or system services blocked by `workspace-write` (e.g., `xcodebuild` / `CoreSimulator`), you may pass `--sandbox danger-full-access` explicitly on that turn; note that this lowers safety by removing sandbox isolation, so pass it only when strictly necessary and prefer read-only or `--write` (+ `--add-dir`) otherwise. Sandbox flags are per-turn and are not persisted across turns. Each turn returns JSON with `thread_id`, `cwd`, `status` (`completed`, `needs_input`, or `failed`), and `message` (plus `reason` = `idle_timeout` or `timeout` when timed out).
@@ -29,9 +29,9 @@ To run independent workers concurrently, issue multiple calls in the same turn. 
 
 ## Model
 
-Check available models and supported efforts with `python3 scripts/codex_review.py models --refresh`. Follow the user's choice when given. Default to 高档 for review and solution design, and 中档 for executing a detailed plan. Ask the user if the choice is unclear.
+Pass `--tier` (`mid` for 中档/中级, `high` for 高档/高级, `max` for 最高) for work or review: default to `high` for review and solution design, and `mid` for executing a detailed plan. Ask the user if the choice is unclear.
 
-Prefer Sol with `xhigh` for 中档 or 中级, Astra with `xhigh` for 高档 or 高级, and Astra with `max` for 最高. Choose a concrete model ID and effort from the list and pass them to `--model` and `--effort` for work or review.
+When the user specifies a concrete model or effort, check available options with `python3 scripts/codex_review.py models --refresh` and pass `--model` / `--effort` directly.
 
 `reply` reuses the model and effort selected for the thread. Pass new options only to change them.
 

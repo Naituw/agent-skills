@@ -49,6 +49,51 @@ REFERENCES_DIR = SKILL_DIR / "references"
 
 KNOWN_EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max", "ultra")
 EFFORT_SYNONYMS = {"extrahigh": "xhigh", "extra-high": "xhigh", "x-high": "xhigh", "x_high": "xhigh"}
+QUOTA_MODES = ("save", "normal", "burn")
+QUOTA_MODE_ALIASES = {
+    "save": "save",
+    "low": "save",
+    "limited": "save",
+    "normal": "normal",
+    "default": "normal",
+    "balanced": "normal",
+    "burn": "burn",
+    "high": "burn",
+    "abundant": "burn",
+    "max": "burn",
+}
+TIERS = ("mid", "high", "max")
+TIER_ALIASES = {
+    "mid": "mid",
+    "medium": "mid",
+    "中": "mid",
+    "中档": "mid",
+    "中级": "mid",
+    "high": "high",
+    "高": "high",
+    "高档": "high",
+    "高级": "high",
+    "max": "max",
+    "最高": "max",
+    "最高档": "max",
+}
+TIER_MATRIX: Dict[str, Dict[str, Tuple[str, str]]] = {
+    "save": {
+        "mid": ("sol", "xhigh"),
+        "high": ("sol", "max"),
+        "max": ("astra", "xhigh"),
+    },
+    "normal": {
+        "mid": ("sol", "xhigh"),
+        "high": ("astra", "xhigh"),
+        "max": ("astra", "max"),
+    },
+    "burn": {
+        "mid": ("astra", "xhigh"),
+        "high": ("astra", "max"),
+        "max": ("astra", "max"),
+    },
+}
 DEFAULT_IDLE_TIMEOUT_SECS = 600
 DEFAULT_TIMEOUT_SECS = 7200
 # Every run uses Codex's default speed tier. Without this, a `service_tier` in the user's Codex config (e.g. "ultrafast")
@@ -108,6 +153,82 @@ def log(message: str) -> None:
 def normalize_effort(value: str) -> str:
     key = value.strip().lower()
     return EFFORT_SYNONYMS.get(key, key)
+
+
+def quota_path() -> Path:
+    return codex_home() / "worker-quota.json"
+
+
+def normalize_quota_mode(value: str) -> str:
+    key = value.strip().lower()
+    if key in QUOTA_MODE_ALIASES:
+        return QUOTA_MODE_ALIASES[key]
+    raise UsageError(
+        f"unknown quota mode '{value}'; expected one of: save (low/limited), normal (default), burn (high/abundant)"
+    )
+
+
+def normalize_tier(value: str) -> str:
+    key = value.strip().lower()
+    if key in TIER_ALIASES:
+        return TIER_ALIASES[key]
+    raise UsageError(f"unknown tier '{value}'; expected one of: mid (中), high (高), max (最高)")
+
+
+def load_quota_mode() -> Tuple[str, str]:
+    """Return (canonical_mode, source). Precedence: CODEX_QUOTA_MODE env > ~/.codex/worker-quota.json > normal."""
+    env_val = os.environ.get("CODEX_QUOTA_MODE", "").strip()
+    if env_val:
+        return normalize_quota_mode(env_val), "env:CODEX_QUOTA_MODE"
+    path = quota_path()
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return "normal", "default"
+    except (OSError, ValueError) as exc:
+        raise UsageError(f"{path} is not valid JSON: {exc}")
+    if not isinstance(raw, dict) or not isinstance(raw.get("mode"), str):
+        raise UsageError(f"{path} must contain a JSON object with string field 'mode'")
+    return normalize_quota_mode(raw["mode"]), str(path)
+
+
+def save_quota_mode(mode: str) -> str:
+    canonical = normalize_quota_mode(mode)
+    path = quota_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as output:
+        temp = Path(output.name)
+        try:
+            json.dump({"mode": canonical}, output, indent=2, ensure_ascii=False)
+            output.write("\n")
+            output.close()
+            os.replace(temp, path)
+        finally:
+            temp.unlink(missing_ok=True)
+    return canonical
+
+
+def resolve_tier(
+    tier_arg: str,
+    catalogue: Sequence[ModelInfo],
+    quota_mode: Optional[str] = None,
+    validate: bool = True,
+) -> Tuple[str, str, str, str]:
+    """Resolve an abstract tier (mid/high/max) under the active quota mode into (model_slug, effort, tier, mode)."""
+    tier = normalize_tier(tier_arg)
+    mode = normalize_quota_mode(quota_mode) if quota_mode is not None else load_quota_mode()[0]
+    family, effort = TIER_MATRIX[mode][tier]
+    if catalogue:
+        info, _ = match_model(family, catalogue)
+        model = info.slug
+    elif validate:
+        raise SetupError(
+            f"no model catalogue found at {codex_home() / 'models_cache.json'} to resolve --tier {tier}. "
+            "Run `python3 scripts/codex_review.py models --refresh` first, or pass explicit --model and --effort."
+        )
+    else:
+        model = family
+    return model, effort, tier, mode
 
 
 # --------------------------------------------------------------------------------------
@@ -292,8 +413,9 @@ def resolve_model(
     effort_arg: Optional[str],
     codex_defaults: Optional[Dict[str, str]] = None,
     validate: bool = True,
+    tier_arg: Optional[str] = None,
 ) -> Resolved:
-    """Pick model and effort without ever asking: explicit > alias/saved default > Codex config."""
+    """Pick model and effort without ever asking: explicit > tier > alias/saved default > Codex config."""
     codex_defaults = codex_defaults or {}
     aliases = {str(k).lower(): str(v) for k, v in dict(cfg.get("aliases") or {}).items()}  # type: ignore[arg-type]
     notes: List[str] = []
@@ -301,6 +423,15 @@ def resolve_model(
     bundle_source = ""
     model: Optional[str] = None
     model_source = "codex-config"
+    effort: Optional[str] = None
+    effort_source = "codex-config"
+
+    tier_model: Optional[str] = None
+    tier_effort: Optional[str] = None
+    tier_source = ""
+    if tier_arg and tier_arg.strip():
+        tier_model, tier_effort, tier_name, quota_mode = resolve_tier(tier_arg, catalogue, validate=validate)
+        tier_source = f"tier:{tier_name}@{quota_mode}"
 
     if model_arg and model_arg.strip():
         key = model_arg.strip().lower()
@@ -317,11 +448,11 @@ def resolve_model(
             model, model_source = model_arg.strip(), "explicit"
             if validate:
                 notes.append("no model catalogue found; model name passed to Codex unchecked")
+    elif tier_model:
+        model, model_source = tier_model, tier_source
     elif cfg.get("default"):
         bundle, bundle_source = parse_bundle(str(cfg["default"])), "config-default"
 
-    effort: Optional[str] = None
-    effort_source = "codex-config"
     if bundle:
         model, model_source = bundle[0], bundle_source
         if validate and catalogue and not any(m.slug == model for m in catalogue):
@@ -331,6 +462,8 @@ def resolve_model(
             )
         if bundle[1]:
             effort, effort_source = bundle[1], bundle_source
+    if tier_effort and not effort:
+        effort, effort_source = tier_effort, tier_source
     if effort_arg and effort_arg.strip():
         effort, effort_source = normalize_effort(effort_arg), "explicit"
 
@@ -900,7 +1033,10 @@ def cmd_run(args: argparse.Namespace) -> int:
     cfg = load_config()
     catalogue = load_catalogue()
     codex_defaults = read_codex_defaults()
-    resolved = resolve_model(cfg, catalogue, args.model, args.effort, codex_defaults, validate=not args.no_validate)
+    resolved = resolve_model(
+        cfg, catalogue, args.model, args.effort, codex_defaults,
+        validate=not args.no_validate, tier_arg=getattr(args, "tier", None),
+    )
 
     root = repo_root(cwd)
     target: Optional[Target] = None
@@ -1160,6 +1296,7 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--focus", help="steer the review toward a concern (switches to a custom review prompt)")
     run.add_argument("--adversarial", action="store_true", help="challenge the approach and assumptions, not just the code")
     run.add_argument("--doc", action="append", default=[], metavar="PATH", help="review a document (repeatable)")
+    run.add_argument("--tier", help="abstract tier (mid/中, high/高, max/最高), resolved via active quota mode")
     run.add_argument("--model", help="model slug, fuzzy name (e.g. 'sol'), or alias")
     run.add_argument("--effort", help="reasoning effort (low, medium, high, xhigh, max, ...)")
     run.add_argument("--ephemeral", action="store_true", help="do not persist the Codex session")
